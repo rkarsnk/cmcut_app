@@ -1,12 +1,12 @@
 """cut4パイプラインの成果物を検証する(cmcut_pipeline.shから呼ばれる)。
 
-使い方: verify.py <segments.txt> <中間ファイルdir> <完成MP4> <結果テキスト>
+使い方: verify.py <segments.txt> <中間ファイルdir> <マスターTS> <結果テキスト>
 
 計測するもの:
   1. 区間ごとの映像長と音声長(atrimした範囲の長さ)の差、連結後のPCMの実長
-  2. 完成MP4の映像フレーム数とフレーム間隔の異常(継ぎ目の飛び・重なり)
-  3. 完成MP4の映像長と音声長の差、開始位置の差
-  4. 完成MP4をフルデコードしたときのエラー件数
+  2. マスターの映像フレーム数とフレーム間隔の異常(継ぎ目の飛び・重なり)
+  3. マスターの映像長と音声長の差、開始位置の差
+  4. マスターをフルデコードしたときのエラー件数
 
 終了コード: 0=異常なし / 3=異常あり / それ以外=検証自体の失敗
 標準ライブラリのみを使い、計測はffprobe/ffmpegに任せる。
@@ -24,7 +24,7 @@ AAC_PRIMING = 1024  # AACエンコーダが先頭に付ける無音サンプル�
 TOL_SYNC = FRAME / 2  # 区間の映像長と音声長の差
 TOL_OFFSET = FRAME  # 開始位置の差
 TOL_INTERVAL = 0.001  # フレーム間隔
-TOL_LENGTH = 0.050  # 完成MP4の長さの差(AACの末尾は1フレーム=21ms単位に切り上がる)
+TOL_LENGTH = 0.050  # マスターの長さの差(AACの末尾は1フレーム=21ms単位に切り上がる)
 
 
 def ffprobe(path, *args):
@@ -49,7 +49,7 @@ def bad_intervals(times):
 
 
 def main():
-    segments_path, tmp, mp4, result_path = sys.argv[1:]
+    segments_path, tmp, master, result_path = sys.argv[1:]
     lines = []
     problems = []
 
@@ -83,9 +83,9 @@ def main():
     out(f"  連結後PCMの実長: {pcm:.6f}秒 / 範囲長の合計 {total_audio:.6f}秒"
         f" / 差 {(pcm - total_audio) * 1000:+.3f}ms [{result}]")
 
-    video_times, _ = packet_span(mp4, "v:0")
+    video_times, _ = packet_span(master, "v:0")
     out()
-    out("■ 完成MP4の映像フレーム")
+    out("■ マスターの映像フレーム")
     result = check(len(video_times) == total_frames, "映像フレーム数")
     out(f"  フレーム数: {len(video_times)} (区間の合計 {total_frames}) [{result}]")
     bad = bad_intervals(video_times)
@@ -94,8 +94,8 @@ def main():
     for at, gap in bad[:20]:
         out(f"    {at - video_times[0]:.3f}秒: 間隔 {gap * 1000:.3f}ms (正常 {FRAME * 1000:.3f}ms)")
 
-    audio_times, audio_last = packet_span(mp4, "a:0")
-    rate = int(ffprobe(mp4, "-select_streams", "a:0",
+    audio_times, audio_last = packet_span(master, "a:0")
+    rate = int(ffprobe(master, "-select_streams", "a:0",
                        "-show_entries", "stream=sample_rate")["streams"][0]["sample_rate"])
     priming = AAC_PRIMING / rate
     video_len = video_times[-1] - video_times[0] + FRAME
@@ -103,7 +103,7 @@ def main():
     diff = audio_len - video_len
     offset = audio_times[0] + priming - video_times[0]
     out()
-    out("■ 完成MP4の映像長と音声長")
+    out("■ マスターの映像長と音声長")
     out(f"  映像 {video_len:.6f}秒 / 音声 {audio_len:.6f}秒 / 差(音声-映像) {diff * 1000:+.3f}ms")
     result = check(abs(diff - priming) <= TOL_LENGTH, "映像長と音声長の差")
     out(f"  プライミングを除いた差: {(diff - priming) * 1000:+.3f}ms [{result}]")
@@ -113,13 +113,13 @@ def main():
         "その分長いのは正常。")
 
     decode = subprocess.run(
-        ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", mp4,
+        ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", master,
          "-map", "0:v:0", "-map", "0:a:0", "-fps_mode", "passthrough", "-f", "null", "-"],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     errors = [e for e in decode.stderr.decode(errors="replace").splitlines() if e.strip()]
     result = check(not errors and decode.returncode == 0, "デコードエラー")
     out()
-    out("■ 完成MP4のフルデコード")
+    out("■ マスターのフルデコード")
     out(f"  デコードエラー: {len(errors)}件 (終了コード {decode.returncode}) [{result}]")
     for e in errors[:20]:
         out(f"    {e}")

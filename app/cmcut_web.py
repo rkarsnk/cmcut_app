@@ -4,8 +4,10 @@ LAN内利用前提。認証なしなので公開範囲はホストのLANに限�
 
 /recordedのTSを選び、cmcut_pipeline.shを呼び出して結果を見せるだけの薄い画面で、
 処理の中身(cut4方式)はすべてパイプライン側にある。同時に動かせるジョブは検出・
-エンコードを合わせて1つだけ。ジョブの状態はメモリ上にのみ持ち、再起動で消える
-(完成ファイルは/work/out、区間と検証結果は/work/jobs/<ジョブ>/に残る)。
+エンコード・境界フレーム生成を合わせて1つだけ。ジョブの状態はメモリ上にのみ持ち、再起動で
+消える(完成ファイルは/work/out、区間・境界フレーム・検証結果は/work/jobs/<ジョブ>/に残る)。
+成果物は「マスター作成」ならマスターTSのみ、「マスター＋Apple」ならそれに加えてApple
+1080p60エンコードのMP4。
 
 起動: python3 /app/cmcut_web.py
 """
@@ -31,6 +33,8 @@ JOBS = os.path.join(WORK, "jobs")
 PIPELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cmcut_pipeline.sh")
 MAX_BODY = 1024 * 1024
 LOG_LINES = 200
+JOB_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]{9}")
+FRAME_FILE = re.compile(r"s[0-9]{3}_(start|end)_[0-3]\.jpg")
 
 
 class UserError(Exception):
@@ -72,6 +76,15 @@ def sanitize_name(name):
     return name.encode("utf-8")[:200].decode("utf-8", "ignore") or "cmcut"
 
 
+def read_frames(job_dir):
+    """パイプラインが書いた境界フレームの一覧(frames/frames.json)。なければNone。"""
+    try:
+        with open(os.path.join(job_dir, "frames", "frames.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def read_text(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -83,21 +96,27 @@ def read_text(path):
 class Job:
     """パイプラインの1回の実行。"""
 
-    def __init__(self, kind, source, segments=None, name=None, apple=False):
+    def __init__(self, kind, source, segments=None, name=None, apple=False, keyframes=None):
         self.id = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}"
         self.kind = kind
         self.input = source
         self.name = name
+        self.requested = segments  # 依頼された区間(UIで、生成後に編集されたかの判定に使う)
         self.status = "running"
         self.dir = os.path.join(JOBS, self.id)
         self.log = deque(maxlen=LOG_LINES)
         self.log_lock = threading.Lock()
         os.makedirs(self.dir)
 
+        self.source_stat = source_stat(source)
         command = ["bash", PIPELINE, f"--{kind}", os.path.join(RECORDED, source), self.dir]
-        if kind == "run":
+        if kind in ("run", "frames"):
             with open(os.path.join(self.dir, "segments.txt"), "w", encoding="utf-8") as f:
                 f.write(segments.replace("\r\n", "\n").rstrip("\n") + "\n")
+        if keyframes:
+            # 同じ録画で取得済みのキーフレーム一覧を再利用し、ファイル全体の読み直しを省く。
+            shutil.copyfile(keyframes, os.path.join(self.dir, "keyframes.txt"))
+        if kind == "run":
             command.append(name)
             if apple:
                 command.append("--apple")
@@ -112,6 +131,9 @@ class Job:
         finally:
             code = self.process.wait()
             self.status = {0: "done", 3: "warning"}.get(code, "failed")
+            path = os.path.join(self.dir, "keyframes.txt")
+            if self.status != "failed" and os.path.isfile(path):
+                keyframe_cache[self.input] = (path, self.source_stat)
 
     def _read_log(self):
         # ffmpegの進捗は\rで同じ行を書き換えるので、\rで終わった行は次の行で置き換える。
@@ -144,11 +166,20 @@ class Job:
             "status": status, "log": log,
             "segments": read_text(os.path.join(self.dir, "segments.txt")) if finished else "",
             "verify": read_text(os.path.join(self.dir, "verify.txt")) if finished else "",
+            "frames": read_frames(self.dir) if finished and self.kind != "run" else None,
+            "requested": self.requested,
         }
+
+
+def source_stat(source):
+    st = os.stat(os.path.join(RECORDED, source))
+    return st.st_size, st.st_mtime_ns
 
 
 current_job = None
 job_lock = threading.Lock()
+# 入力ファイル名 -> (keyframes.txtのパス, 取得時の入力のサイズと更新時刻)。
+keyframe_cache = {}
 
 
 def start_job(kind, body):
@@ -165,10 +196,15 @@ def start_job(kind, body):
     if source not in {f["name"] for f in list_recorded()}:
         raise UserError("入力ファイルを一覧から選んでください")
     options = {}
-    if kind == "run":
+    if kind in ("run", "frames"):
         options["segments"] = text("segments").encode("utf-8", "replace").decode("utf-8")
         if not options["segments"].strip():
             raise UserError("保持区間が空です。先にCM区間を検出するか、区間を入力してください")
+    if kind == "frames":
+        cached = keyframe_cache.get(source)
+        if cached and os.path.isfile(cached[0]) and cached[1] == source_stat(source):
+            options["keyframes"] = cached[0]
+    if kind == "run":
         if text("mode") not in ("master", "apple"):
             raise UserError("成果物の指定が不正です")
         options["apple"] = text("mode") == "apple"
@@ -207,6 +243,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(job.state() if job else None)
         elif path.startswith("/download/"):
             self._download(unquote(path[len("/download/"):]))
+        elif path.startswith("/frames/"):
+            self._frame(path[len("/frames/"):])
         else:
             self._json({"error": "見つかりません"}, 404)
 
@@ -227,8 +265,27 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.close_connection = True  # ダウンロードの中断
 
+    def _frame(self, rest):
+        # /frames/<ジョブID>/<画像名>。どちらも決まった形式の名前だけを受け付ける。
+        job_id, _, name = rest.partition("/")
+        path = os.path.join(JOBS, job_id, "frames", name)
+        if not (JOB_ID.fullmatch(job_id) and FRAME_FILE.fullmatch(name)
+                and os.path.isfile(path) and not os.path.islink(path)):
+            self._json({"error": "画像がありません"}, 404)
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        # 同じジョブの画像は作り直さない(再生成は別ジョブ)のでキャッシュしてよい。
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
-        kind = {"/api/detect": "detect", "/api/run": "run"}.get(self.path)
+        kind = {"/api/detect": "detect", "/api/run": "run", "/api/frames": "frames"}.get(self.path)
         try:
             if not kind:
                 raise UserError("見つかりません", 404)
@@ -276,6 +333,17 @@ pre { border: 1px solid #8888; padding: .5rem; max-height: 22rem; overflow: auto
 small { opacity: .75; }
 button { font: inherit; padding: .3rem 1rem; }
 #error { color: #d33; }
+h3 { font-size: 1rem; margin: 1rem 0 .3rem; }
+.seg { border: 1px solid #8888; padding: .3rem .5rem; margin: .5rem 0; }
+.seg h4 { margin: 0; font-size: .95rem; font-family: monospace; }
+.bd { margin: .3rem 0; }
+.bd > div { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .3rem; }
+figure { margin: 0; }
+figure img { display: block; width: 100%; height: auto; border: 3px solid; box-sizing: border-box; }
+figure.keep img { border-color: #2a2; }
+figure.drop img { border-color: #888; border-style: dashed; opacity: .8; }
+figcaption { font-size: .8rem; line-height: 1.3; }
+#frames-note { color: #c80; }
 </style>
 </head>
 <body>
@@ -290,9 +358,16 @@ button { font: inherit; padding: .3rem 1rem; }
 <small>残す区間を1行に「開始秒 終了秒」で表示します。この欄は検出結果の確認・修正用です。
 修正した時刻は、実行時にその時刻以降で最も近いキーフレームへ自動で合わせます。</small>
 
+<h3>境界フレーム</h3>
+<p><button id="frames-btn" disabled>現在の区間で境界フレームを再生成</button></p>
+<small>各保持区間の開始（CM→本編）と終了（本編→CM）の切断点について、-1秒・直前・直後・+1秒のフレームを表示します。
+緑枠が残るフレーム、灰色の点線枠が除去されるフレームです。時刻はファイル先頭からの位置で、実行時と同じくキーフレームへ合わせた後のものです。</small>
+<p id="frames-note" role="status"></p>
+<div id="frames"></div>
+
 <h2>3. 成果物</h2>
-<label><input type="radio" name="mode" value="master" checked> マスター作成（cut4方式）</label>
-<label><input type="radio" name="mode" value="apple"> マスター＋Apple 1080p60エンコード</label>
+<label><input type="radio" name="mode" value="master" checked> マスター作成（cut4方式・マスターTSのみ）</label>
+<label><input type="radio" name="mode" value="apple"> マスター＋Apple 1080p60エンコード（マスターTS＋MP4）</label>
 <p><label>出力名（任意・拡張子なし。空なら入力ファイル名）
 <input type="text" id="name"></label></p>
 <p><button id="run" disabled>エンコード実行</button></p>
@@ -305,13 +380,15 @@ button { font: inherit; padding: .3rem 1rem; }
 <div id="verifybox" hidden><h2>検証結果</h2><pre id="verify"></pre></div>
 
 <h2>完成ファイル</h2>
+<small>マスターは <code>.ts</code>、Apple 1080p60エンコードは <code>_Apple1080p60.mp4</code> です。</small>
 <ul id="outputs"></ul>
 
 <script>
 const $ = id => document.getElementById(id);
 const STATUS = {running: "実行中", done: "完了", warning: "完了（検証で異常あり。検証結果を確認してください）", failed: "失敗"};
-const KIND = {detect: "CM区間の検出", run: "エンコード"};
+const KIND = {detect: "CM区間の検出", run: "エンコード", frames: "境界フレームの生成"};
 const segments = {};   // 入力ファイルごとの区間。別ファイルの区間を誤って使わないため
+const frames = {};     // 入力ファイルごとの境界フレーム {job, data, stale}
 let selected = null, running = true, seen = null;
 
 function size(n) {
@@ -324,12 +401,41 @@ function info(f) {
 }
 function buttons() {
   $("detect").disabled = running || selected === null;
-  $("run").disabled = running || selected === null || !$("segments").value.trim();
+  $("run").disabled = $("frames-btn").disabled =
+    running || selected === null || !$("segments").value.trim();
+}
+function el(tag, props, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+function renderFrames() {
+  const f = selected === null ? null : frames[selected];
+  $("frames-note").textContent = !f ? "" : !f.data
+    ? "境界フレームを生成できませんでした（ログを確認し、再生成してください）"
+    : f.stale ? "保持区間が編集されています。表示中のフレームは編集前の区間のものです（再生成で更新できます）" : "";
+  if (!f || !f.data) { $("frames").replaceChildren(); return; }
+  const {segments: segs, boundaries} = f.data;
+  $("frames").replaceChildren(...segs.map((seg, i) => {
+    const box = el("div", {className: "seg"},
+      el("h4", {textContent: `区間${i + 1}: ${seg.start.toFixed(6)} ${seg.end.toFixed(6)}`
+        + `（${(seg.end - seg.start).toFixed(1)}秒）`}));
+    for (const b of boundaries.filter(b => b.segment === i + 1)) {
+      const title = b.kind === "start" ? "開始（CM→本編）" : "終了（本編→CM）";
+      box.append(el("div", {className: "bd"}, el("small", {textContent: title}),
+        el("div", {}, ...b.frames.map(fr => el("figure", {className: fr.side === "保持" ? "keep" : "drop"},
+          el("img", {src: `/frames/${f.job}/${fr.file}`, alt: `${title} ${fr.label}`, loading: "lazy",
+                     width: 320, height: 180}),
+          el("figcaption", {textContent: `${fr.label} ${fr.clock}（${fr.side}）`}))))));
+    }
+    return box;
+  }));
 }
 function select(name) {
   selected = name;
   $("segments").value = segments[name] || "";
   for (const r of document.querySelectorAll("input[name=input]")) r.checked = r.value === name;
+  renderFrames();
   buttons();
 }
 async function api(path, body) {
@@ -372,6 +478,15 @@ async function showJob(job) {
       seen = job.id;
       if (job.kind === "detect" && job.status === "done") {
         segments[job.input] = job.segments;
+        frames[job.input] = {job: job.id, data: job.frames, stale: false};
+        if (selected === null || selected === job.input) select(job.input);
+      }
+      if (job.kind === "frames" && job.status === "done") {
+        // 区間の欄は書き換えない(表示はスナップ後の時刻で、実行時も同じ時刻に合わせられる)。
+        // ページを開き直した場合だけ、依頼した区間を欄に戻す。
+        if (segments[job.input] === undefined) segments[job.input] = job.requested;
+        frames[job.input] = {job: job.id, data: job.frames,
+                             stale: segments[job.input] !== job.requested};
         if (selected === null || selected === job.input) select(job.input);
       }
       await loadFiles();
@@ -398,10 +513,14 @@ async function start(path, body) {
   }
 }
 $("segments").oninput = () => {
-  if (selected !== null) segments[selected] = $("segments").value;
+  if (selected !== null) {
+    segments[selected] = $("segments").value;
+    if (frames[selected] && !frames[selected].stale) { frames[selected].stale = true; renderFrames(); }
+  }
   buttons();
 };
 $("detect").onclick = () => start("/api/detect", {input: selected});
+$("frames-btn").onclick = () => start("/api/frames", {input: selected, segments: $("segments").value});
 $("run").onclick = () => start("/api/run", {
   input: selected, segments: $("segments").value, name: $("name").value,
   mode: document.querySelector("input[name=mode]:checked").value});

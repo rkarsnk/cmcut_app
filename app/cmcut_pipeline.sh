@@ -5,9 +5,15 @@
 # 使い方:
 #   cmcut_pipeline.sh --detect <入力TS> <作業dir>
 #       ComskipでCM区間を検出し、保持区間を <作業dir>/segments.txt に書く(検出のみ)。
+#       続けて各境界の前後のフレーム画像を <作業dir>/frames/ に書き出す(--framesと同じ)。
+#   cmcut_pipeline.sh --frames <入力TS> <作業dir>
+#       <作業dir>/segments.txt の区間をキーフレームへスナップし、各境界(保持区間の
+#       開始・終了=CMへの出入り)の前後のフレーム画像を <作業dir>/frames/ に書き出す。
+#       一覧は <作業dir>/frames/frames.json。
 #   cmcut_pipeline.sh --run <入力TS> <作業dir> <出力ベース名> [--apple]
-#       <作業dir>/segments.txt の区間でマスター(.ts/.mp4)を作り、検証する。
-#       --apple を付けるとマスターTSからApple 1080p60相当のエンコードも続けて行う。
+#       <作業dir>/segments.txt の区間でマスター(.ts のみ)を作り、検証する。
+#       --apple を付けるとマスターTSからApple 1080p60相当のエンコード(_Apple1080p60.mp4)も
+#       続けて行う。MP4を作るのはこの場合だけ。
 #   入力TSは/recorded配下、作業dirは/work配下に限る。成果物は/work/outに出す。
 #
 # 終了コード: 0=正常 / 3=成果物はできたが検証で異常を検出 / それ以外=失敗
@@ -27,8 +33,11 @@
 #   - 音声: 映像と同一の絶対時刻範囲をPCMで切り出して連結し、1本の連続したAAC 192kとして
 #     一度だけエンコードする(区間ごとにAAC化すると継ぎ目でズレや壊れたフレームが出る)。
 #   - 多重化: 各映像区間の長さは「映像パケット数 × 1001/30000」で明示する。
-#   - 検証(verify.py): 区間ごとの映像長と音声長の差、完成MP4のフレーム数・フレーム間隔の
-#     異常、完成MP4の映像長と音声長の差、フルデコード時のエラー件数。
+#   - 検証(verify.py): 区間ごとの映像長と音声長の差、マスターTSのフレーム数・フレーム間隔の
+#     異常、マスターTSの映像長と音声長の差、フルデコード時のエラー件数。
+#   - 境界フレーム: 各境界の切断点(保持区間の開始は開始時刻のフレーム、終了は最初に
+#     落とすフレーム=終了時刻の2フレーム前)について、-1秒・直前・直後・+1秒の4枚を
+#     横320pxのJPEGで書き出す。キーフレーム一覧(keyframes.txt)が作業dirにあれば再利用する。
 #
 # 映像は29.97fps(1080i)の放送TSを前提とする。
 
@@ -45,6 +54,7 @@ log() { printf '[%(%H:%M:%S)T] %s\n' -1 "$*"; }
 die() { log "エラー: $*"; exit 1; }
 usage() {
   echo "使い方: $0 --detect <入力TS> <作業dir>"
+  echo "        $0 --frames <入力TS> <作業dir>"
   echo "        $0 --run <入力TS> <作業dir> <出力ベース名> [--apple]"
   exit 64
 }
@@ -79,10 +89,15 @@ probe_format() { # <項目名> <ファイル>
 snap_segments() {
   local src=$1 base
   base=$(probe_format start_time "$INPUT")
-  log "映像キーフレームの一覧を取得中(ファイル全体を読むため時間がかかる)"
-  nice -n 10 ffprobe -v error -select_streams v:0 \
-    -show_entries packet=pts_time,flags -of csv=p=0 -- "$INPUT" \
-    | awk -F, '$2 ~ /K/ && $1 != "N/A" { print $1 }' > "$WORK/keyframes.txt"
+  if [[ -s $WORK/keyframes.txt ]]; then
+    log "映像キーフレームの一覧は取得済みのものを使う"
+  else
+    log "映像キーフレームの一覧を取得中(ファイル全体を読むため時間がかかる)"
+    nice -n 10 ffprobe -v error -select_streams v:0 \
+      -show_entries packet=pts_time,flags -of csv=p=0 -- "$INPUT" \
+      | awk -F, '$2 ~ /K/ && $1 != "N/A" { print $1 }' > "$WORK/keyframes.txt.new"
+    mv -- "$WORK/keyframes.txt.new" "$WORK/keyframes.txt"
+  fi
   python3 -I - "$src" "$WORK/keyframes.txt" "$base" "$WORK/segments.txt.new" <<'PY' || die "保持区間を確定できなかった"
 import bisect
 import re
@@ -168,13 +183,105 @@ detect() {
 
   snap_segments "$WORK/keep_raw.txt"
   log "検出完了"
+  # 境界フレームは確認用なので、失敗しても検出結果は使えるようにする。
+  extract_frames || log "警告: 境界フレームを抽出できなかった(「境界フレームを再生成」で再試行できる)"
+}
+
+# --- 境界フレーム(--detectの後半と--frames) ---
+
+# segments.txt(スナップ済み)の各境界の前後のフレームを frames/ に書き出す。
+extract_frames() {
+  local dir=$WORK/frames
+  rm -rf -- "$dir"
+  mkdir -- "$dir"
+  log "境界フレームを抽出中(1境界につき4枚)"
+  python3 -I - "$INPUT" "$WORK/segments.txt" "$dir" "$(probe_format duration "$INPUT")" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+src, seg_path, out_dir, duration = sys.argv[1:]
+duration = float(duration)
+FRAME = 1001 / 30000
+PRE = 3  # 目的のフレームの何秒手前からデコードするか(放送のGOPは0.5〜1秒程度)
+# 1080iの放送TSを横320pxに縮小する(SARを反映して表示上の縦横比に合わせる)。
+VF = "yadif=deint=interlaced,scale=320:trunc(320/dar/2)*2,setsar=1"
+
+
+def clock(t):
+    m, sec = divmod(t, 60)
+    h, m = divmod(int(m), 60)
+    return f"{h}:{m:02d}:{sec:06.3f}" if h else f"{m}:{sec:06.3f}"
+
+
+with open(seg_path) as f:
+    segments = [tuple(map(float, line.split())) for line in f if line.strip()]
+
+# 切断点 = 保持側と除去側が切り替わる最初のフレームの時刻。
+# 開始境界: 開始時刻のフレームから保持。終了境界: 終了キーフレームとその直前のB 2枚を落とすので
+# 終了時刻の2フレーム前から除去(パイプラインの切り出しと同じ)。
+boundaries = []
+for i, (start, end) in enumerate(segments, 1):
+    boundaries.append({"segment": i, "kind": "start", "cut": start, "keep_after": True})
+    boundaries.append({"segment": i, "kind": "end", "cut": end - 2 * FRAME, "keep_after": False})
+
+failed = 0
+for n, b in enumerate(boundaries, 1):
+    cut = b["cut"]
+    shots = [("-1秒", cut - 1, False), ("直前", cut - FRAME, False),
+             ("直後", cut, True), ("+1秒", cut + 1, True)]
+    b["frames"] = []
+    side = "保持" if b["keep_after"] else "除去"
+    other = "除去" if b["keep_after"] else "保持"
+    print(f"  境界 {n}/{len(boundaries)}: 区間{b['segment']}の"
+          f"{'開始' if b['kind'] == 'start' else '終了'} {clock(cut)}", flush=True)
+    for k, (label, t, after) in enumerate(shots):
+        if t < 0 or t > duration:
+            continue
+        name = f"s{b['segment']:03d}_{b['kind']}_{k}.jpg"
+        # 入力側のシークはDTS基準でキーフレームに飛ぶため、キーフレーム直前に表示される
+        # Bフレーム(前GOP参照)が取れない。PRE秒手前からデコードし、出力側の-ssで目的の
+        # フレームを選ぶ。表示時刻ちょうどは丸め誤差で1つずれ得るので半フレーム手前を指定する。
+        pre = max(t - PRE, 0)
+        rel = max(t - FRAME / 2 - pre, 0)
+        cmd = ["nice", "-n", "10", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-ss", f"{pre:.6f}", "-i", src, "-ss", f"{rel:.6f}",
+               "-map", "0:v:0", "-an", "-sn", "-dn",
+               "-frames:v", "1", "-vf", VF, "-q:v", "5", os.path.join(out_dir, name)]
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE)
+        if r.returncode != 0 or not os.path.isfile(os.path.join(out_dir, name)):
+            failed += 1
+            msg = r.stderr.decode(errors="replace").strip().splitlines()
+            print(f"    {label} {clock(t)}: 抽出失敗 {msg[-1] if msg else ''}", flush=True)
+            continue
+        b["frames"].append({"label": label, "time": round(t, 6), "clock": clock(t),
+                            "side": side if after else other, "file": name})
+
+with open(os.path.join(out_dir, "frames.json.new"), "w", encoding="utf-8") as f:
+    json.dump({"segments": [{"start": s, "end": e} for s, e in segments],
+               "boundaries": boundaries}, f, ensure_ascii=False)
+os.replace(os.path.join(out_dir, "frames.json.new"), os.path.join(out_dir, "frames.json"))
+total = sum(len(b["frames"]) for b in boundaries)
+print(f"  {len(boundaries)}境界 / {total}枚を書き出した" + (f"(失敗 {failed}枚)" if failed else ""),
+      flush=True)
+PY
+}
+
+frames() {
+  [[ -s $WORK/segments.txt ]] || die "segments.txtがない: $WORK"
+  log "保持区間をキーフレームにスナップ"
+  snap_segments "$WORK/segments.txt"
+  extract_frames || die "境界フレームを抽出できなかった"
+  log "境界フレームの生成完了"
 }
 
 # --- --run ---
 
 run() {
   local apple=$1 suffix s e i n a b d l base join split="" trims="" labels="" packets verify_rc=0
-  local -a suffixes=(.ts .mp4)
+  local -a suffixes=(.ts)
   [[ $apple == 1 ]] && suffixes+=(_Apple1080p60.mp4)
   [[ -s $WORK/segments.txt ]] || die "segments.txtがない: $WORK"
   mkdir -p -- "$OUT_DIR"
@@ -236,17 +343,14 @@ run() {
   nice -n 10 ffmpeg -nostdin -hide_banner -loglevel warning -stats -y \
     -f concat -safe 0 -i "$TMP/list.txt" -i "$TMP/audio.m4a" \
     -map 0:v:0 -map 1:a:0 -c copy -f mpegts "$TMP/master.ts"
-  nice -n 10 ffmpeg -nostdin -hide_banner -loglevel warning -stats -y -i "$TMP/master.ts" \
-    -map 0:v:0 -map 0:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart -f mp4 "$TMP/master.mp4"
 
   log "検証: 同期・フレーム間隔・デコードエラーを計測中"
-  nice -n 10 python3 -I "$APP_DIR/verify.py" "$WORK/segments.txt" "$TMP" "$TMP/master.mp4" \
+  nice -n 10 python3 -I "$APP_DIR/verify.py" "$WORK/segments.txt" "$TMP" "$TMP/master.ts" \
     "$WORK/verify.txt" || verify_rc=$?
   [[ $verify_rc == 0 || $verify_rc == 3 ]] || die "検証スクリプトが失敗した(終了コード $verify_rc)"
 
   mv -- "$TMP/master.ts" "$OUT_DIR/$NAME.ts"
-  mv -- "$TMP/master.mp4" "$OUT_DIR/$NAME.mp4"
-  log "マスター完成: $NAME.ts / $NAME.mp4"
+  log "マスター完成: $NAME.ts"
 
   if [[ $apple == 1 ]]; then
     log "Apple 1080p60相当エンコード"
@@ -276,6 +380,12 @@ case ${1:-} in
     set_input "$2"
     set_work "$3"
     detect
+    ;;
+  --frames)
+    [[ $# == 3 ]] || usage
+    set_input "$2"
+    set_work "$3"
+    frames
     ;;
   --run)
     [[ $# == 4 || ($# == 5 && $5 == --apple) ]] || usage
