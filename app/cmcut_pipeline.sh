@@ -10,6 +10,9 @@
 #       <作業dir>/segments.txt の区間をキーフレームへスナップし、各境界(保持区間の
 #       開始・終了=CMへの出入り)の前後のフレーム画像を <作業dir>/frames/ に書き出す。
 #       一覧は <作業dir>/frames/frames.json。
+#   cmcut_pipeline.sh --tail <入力TS> <作業dir>
+#       録画の末尾3分間を2秒間隔でフレーム抽出し、<作業dir>/tail/ に書き出す(末尾フレーム
+#       シート。一覧は <作業dir>/tail/tail.json)。--detectの最後にも自動で行う。
 #   cmcut_pipeline.sh --run <入力TS> <作業dir> <出力ベース名> [--apple]
 #       <作業dir>/segments.txt の区間でマスター(.ts のみ)を作り、検証する。
 #       --apple を付けるとマスターTSからApple 1080p60相当のエンコード(_Apple1080p60.mp4)も
@@ -38,7 +41,11 @@
 #   - 境界フレーム: 各境界の切断点(保持区間の開始は開始時刻のフレーム、終了は最初に
 #     落とすフレーム=終了時刻の2フレーム前)について、-1秒・直前・直後・+1秒の4枚を
 #     横320pxのJPEGで書き出す。キーフレーム一覧(keyframes.txt)が作業dirにあれば再利用する。
+#   - 末尾フレームシート: 最後の保持区間の内側に残ったCM・番宣は境界に現れないので、
+#     末尾3分間(録画が短ければ全体)を2秒間隔・横320pxのJPEGで並べて目で探せるようにする。
+#     時刻は偶数秒(ファイル先頭からの相対秒)に揃える。
 #
+
 # 映像は29.97fps(1080i)の放送TSを前提とする。
 
 set -euo pipefail
@@ -55,6 +62,7 @@ die() { log "エラー: $*"; exit 1; }
 usage() {
   echo "使い方: $0 --detect <入力TS> <作業dir>"
   echo "        $0 --frames <入力TS> <作業dir>"
+  echo "        $0 --tail <入力TS> <作業dir>"
   echo "        $0 --run <入力TS> <作業dir> <出力ベース名> [--apple]"
   exit 64
 }
@@ -185,6 +193,7 @@ detect() {
   log "検出完了"
   # 境界フレームは確認用なので、失敗しても検出結果は使えるようにする。
   extract_frames || log "警告: 境界フレームを抽出できなかった(「境界フレームを再生成」で再試行できる)"
+  extract_tail || log "警告: 末尾フレームを抽出できなかった"
 }
 
 # --- 境界フレーム(--detectの後半と--frames) ---
@@ -266,6 +275,77 @@ os.replace(os.path.join(out_dir, "frames.json.new"), os.path.join(out_dir, "fram
 total = sum(len(b["frames"]) for b in boundaries)
 print(f"  {len(boundaries)}境界 / {total}枚を書き出した" + (f"(失敗 {failed}枚)" if failed else ""),
       flush=True)
+PY
+}
+
+# --- 末尾フレームシート(--detectの最後と--tail) ---
+
+# 録画の末尾3分間を2秒間隔で tail/ に書き出す。区間には依存しない。
+extract_tail() {
+  local dir=$WORK/tail
+  rm -rf -- "$dir"
+  mkdir -- "$dir"
+  log "末尾フレームを抽出中(末尾3分間を2秒間隔)"
+  python3 -I - "$INPUT" "$dir" "$(probe_format duration "$INPUT")" <<'PY'
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+
+src, out_dir, duration = sys.argv[1:]
+duration = float(duration)
+SPAN = 180  # 末尾の何秒を並べるか
+STEP = 2    # 間隔(秒)。時刻はこの倍数に揃える
+FRAME = 1001 / 30000
+PRE = 3     # 最初の目的時刻の何秒手前からデコードするか(extract_framesと同じ理由)
+# 目的時刻 first + STEP*k ごとに、その時刻以降で最初のフレームを選ぶ(境界フレームと同じく、
+# 丸め誤差のため半フレーム手前から)。fpsフィルタは区間の最後のフレームを選ぶので使わない。
+# 選んだフレームのPTSをkにし、-frame_ptsでファイル名をkにする(途中でフレームが欠けても
+# 時刻と画像の対応がずれない)。
+# yadifは前後のフレームを参照するので、間引く前にかける。
+VF = ("yadif=deint=interlaced,"
+      "select='gte(t,{o})*(isnan(prev_selected_t)"
+      "+gte(floor((t-{o})/{step}),floor((prev_selected_t-{o})/{step})+1))',"
+      "settb=1,setpts='floor((T-{o})/{step})',"
+      "scale=320:trunc(320/dar/2)*2,setsar=1")
+
+
+def clock(t):
+    m, sec = divmod(t, 60)
+    h, m = divmod(int(m), 60)
+    return f"{h}:{m:02d}:{sec:06.3f}" if h else f"{m}:{sec:06.3f}"
+
+
+first = max(math.ceil((duration - SPAN) / STEP) * STEP, 0)
+# 入力側の-ssでseekすると、その位置が時刻0になる(フィルタのtはseek位置からの秒)。
+pre = max(first - PRE, 0)
+cmd = ["nice", "-n", "10", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+       "-ss", f"{pre:.6f}", "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn",
+       "-vf", VF.format(step=STEP, o=f"{first - pre - FRAME / 2:.6f}"),
+       "-fps_mode", "passthrough", "-q:v", "5", "-frame_pts", "1",
+       os.path.join(out_dir, "t%03d.jpg")]
+r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+if r.returncode != 0:
+    msg = r.stderr.decode(errors="replace").strip().splitlines()
+    sys.exit(f"  ffmpegが失敗した: {msg[-1] if msg else r.returncode}")
+
+frames = []
+for name in sorted(n for n in os.listdir(out_dir) if re.fullmatch(r"t[0-9]{3}\.jpg", n)):
+    t = first + STEP * int(name[1:4])
+    if t > duration:  # 末尾で余分に出たもの
+        os.remove(os.path.join(out_dir, name))
+        continue
+    frames.append({"time": t, "clock": clock(t), "file": name})
+if not frames:
+    sys.exit("  フレームを1枚も書き出せなかった")
+
+with open(os.path.join(out_dir, "tail.json.new"), "w", encoding="utf-8") as f:
+    json.dump({"duration": duration, "start": first, "step": STEP, "frames": frames}, f,
+              ensure_ascii=False)
+os.replace(os.path.join(out_dir, "tail.json.new"), os.path.join(out_dir, "tail.json"))
+print(f"  {clock(first)}〜{clock(frames[-1]['time'])} の{len(frames)}枚を書き出した", flush=True)
 PY
 }
 
@@ -386,6 +466,13 @@ case ${1:-} in
     set_input "$2"
     set_work "$3"
     frames
+    ;;
+  --tail)
+    [[ $# == 3 ]] || usage
+    set_input "$2"
+    set_work "$3"
+    extract_tail || die "末尾フレームを抽出できなかった"
+    log "末尾フレームの生成完了"
     ;;
   --run)
     [[ $# == 4 || ($# == 5 && $5 == --apple) ]] || usage

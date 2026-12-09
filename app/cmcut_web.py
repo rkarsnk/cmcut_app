@@ -5,9 +5,11 @@ LAN内利用前提。認証なしなので公開範囲はホストのLANに限�
 /recordedのTSを選び、cmcut_pipeline.shを呼び出して結果を見せるだけの薄い画面で、
 処理の中身(cut4方式)はすべてパイプライン側にある。同時に動かせるジョブは検出・
 エンコード・境界フレーム生成を合わせて1つだけ。ジョブの状態はメモリ上にのみ持ち、再起動で
-消える(完成ファイルは/work/out、区間・境界フレーム・検証結果は/work/jobs/<ジョブ>/に残る)。
+消える(完成ファイルは/work/out、区間・境界フレーム・末尾フレーム・検証結果は/work/jobs/<ジョブ>/に残る)。
 成果物は「マスター作成」ならマスターTSのみ、「マスター＋Apple」ならそれに加えてApple
 1080p60エンコードのMP4。
+「終了位置」が指定されていれば、エンコードと境界フレームの再生成の前に、保持区間の最後の
+区間の終わりをその位置に置き換えてからパイプラインに渡す。
 
 起動: python3 /app/cmcut_web.py
 """
@@ -20,6 +22,7 @@ import signal
 import subprocess
 import threading
 import time
+import unicodedata
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlsplit
@@ -35,6 +38,10 @@ MAX_BODY = 1024 * 1024
 LOG_LINES = 200
 JOB_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]{9}")
 FRAME_FILE = re.compile(r"s[0-9]{3}_(start|end)_[0-3]\.jpg")
+TAIL_FILE = re.compile(r"t[0-9]{3}\.jpg")
+# パイプライン(snap_segments)と同じ「開始秒 終了秒」の形式。
+SEGMENT_LINE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)")
+NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 
 class UserError(Exception):
@@ -76,13 +83,83 @@ def sanitize_name(name):
     return name.encode("utf-8")[:200].decode("utf-8", "ignore") or "cmcut"
 
 
-def read_frames(job_dir):
-    """パイプラインが書いた境界フレームの一覧(frames/frames.json)。なければNone。"""
+def read_json(path):
     try:
-        with open(os.path.join(job_dir, "frames", "frames.json"), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def read_frames(job_dir):
+    """パイプラインが書いた境界フレームの一覧(frames/frames.json)。なければNone。"""
+    return read_json(os.path.join(job_dir, "frames", "frames.json"))
+
+
+def read_tail(job_dir):
+    """パイプラインが書いた末尾フレームの一覧(tail/tail.json)。なければNone。"""
+    return read_json(os.path.join(job_dir, "tail", "tail.json"))
+
+
+def clock(t):
+    m, sec = divmod(t, 60)
+    h, m = divmod(int(m), 60)
+    return f"{h}:{m:02d}:{sec:06.3f}" if h else f"{m}:{sec:06.3f}"
+
+
+def parse_position(text):
+    """終了位置の入力(秒数、分:秒、時:分:秒。全角も可)を秒にする。空ならNone。"""
+    text = unicodedata.normalize("NFKC", text).strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if (len(parts) > 3 or not NUMBER.fullmatch(parts[-1])
+            or not all(p.isascii() and p.isdigit() for p in parts[:-1])):
+        raise UserError(f"終了位置は秒数か「分:秒」「時:分:秒」で指定してください: {text}")
+    sec = float(parts[-1])
+    nums = [int(p) for p in parts[:-1]]
+    if (len(parts) > 1 and sec >= 60) or (len(parts) == 3 and nums[1] >= 60):
+        raise UserError(f"終了位置の分・秒は60未満で指定してください: {text}")
+    total = 0
+    for n in nums:
+        total = total * 60 + n
+    return total * 60 + sec
+
+
+def apply_end(segments, end):
+    """保持区間のテキストのうち最後の区間の終わりをend(秒)に置き換えたテキストを返す。
+
+    最後の区間とは、コメントと空行を除いた最後の行(パイプラインは時刻順を要求する)。
+    endが最後の区間の開始以前ならUserError。戻り値は(新しいテキスト, 開始, 元の終了)。
+    """
+    lines = segments.replace("\r\n", "\n").split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        body = lines[i].split("#", 1)[0].strip()
+        if body:
+            break
+    else:
+        raise UserError("保持区間が空です")
+    m = SEGMENT_LINE.fullmatch(body)
+    if not m:
+        raise UserError(f"最後の区間が「開始秒 終了秒」の形式ではありません: {body}")
+    start, old_end = float(m[1]), float(m[2])
+    if end <= start:
+        raise UserError(f"終了位置 {clock(end)}（{end:g}秒）が最後の区間の開始 "
+                        f"{clock(start)}（{start:g}秒）以前です")
+    lines[i] = f"{m[1]} {end:.6f}"
+    return "\n".join(lines), start, old_end
+
+
+def probe_duration(source):
+    """録画の長さ(秒)。パイプラインと同じくffprobeのformat=durationを使う。"""
+    try:
+        r = subprocess.run(["nice", "-n", "10", "ffprobe", "-v", "error", "-show_entries",
+                            "format=duration", "-of", "default=nw=1:nk=1",
+                            "--", os.path.join(RECORDED, source)],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        return float(r.stdout.decode().strip().splitlines()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        raise UserError("録画の長さを取得できないため、終了位置を確認できません", 500) from None
 
 
 def read_text(path):
@@ -96,17 +173,23 @@ def read_text(path):
 class Job:
     """パイプラインの1回の実行。"""
 
-    def __init__(self, kind, source, segments=None, name=None, apple=False, keyframes=None):
+    def __init__(self, kind, source, segments=None, name=None, apple=False, keyframes=None,
+                 requested=None, requested_end="", end_note=None):
         self.id = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}"
         self.kind = kind
         self.input = source
         self.name = name
-        self.requested = segments  # 依頼された区間(UIで、生成後に編集されたかの判定に使う)
+        # 依頼された区間と終了位置(UIで、生成後に編集されたかの判定に使う)。
+        # segmentsは終了位置を適用した後のもので、これをパイプラインに渡す。
+        self.requested = segments if requested is None else requested
+        self.requested_end = requested_end
         self.status = "running"
         self.dir = os.path.join(JOBS, self.id)
         self.log = deque(maxlen=LOG_LINES)
         self.log_lock = threading.Lock()
         os.makedirs(self.dir)
+        if end_note:
+            self._append(end_note.encode(), False)
 
         self.source_stat = source_stat(source)
         command = ["bash", PIPELINE, f"--{kind}", os.path.join(RECORDED, source), self.dir]
@@ -167,7 +250,9 @@ class Job:
             "segments": read_text(os.path.join(self.dir, "segments.txt")) if finished else "",
             "verify": read_text(os.path.join(self.dir, "verify.txt")) if finished else "",
             "frames": read_frames(self.dir) if finished and self.kind != "run" else None,
+            "tail": read_tail(self.dir) if finished and self.kind == "detect" else None,
             "requested": self.requested,
+            "requested_end": self.requested_end,
         }
 
 
@@ -200,6 +285,19 @@ def start_job(kind, body):
         options["segments"] = text("segments").encode("utf-8", "replace").decode("utf-8")
         if not options["segments"].strip():
             raise UserError("保持区間が空です。先にCM区間を検出するか、区間を入力してください")
+        # 終了位置: 最後の保持区間の終わりを置き換える(区間を手で書き換えていても同じ)。
+        end_text = text("end")  # UIでの比較用にそのまま返す
+        end = parse_position(end_text)
+        if end is not None:
+            duration = probe_duration(source)
+            if end > duration:
+                raise UserError(f"終了位置 {clock(end)}（{end:g}秒）が録画の長さ "
+                                f"{clock(duration)}（{duration:.3f}秒）を超えています")
+            options["requested"] = options["segments"]
+            options["segments"], start, old_end = apply_end(options["segments"], end)
+            options["end_note"] = (f"終了位置の指定: 最後の区間 {start:g}-{old_end:g} の終わりを "
+                                   f"{end:.6f}（{clock(end)}）に置き換えた")
+        options["requested_end"] = end_text
     if kind == "frames":
         cached = keyframe_cache.get(source)
         if cached and os.path.isfile(cached[0]) and cached[1] == source_stat(source):
@@ -244,7 +342,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/download/"):
             self._download(unquote(path[len("/download/"):]))
         elif path.startswith("/frames/"):
-            self._frame(path[len("/frames/"):])
+            self._frame(path[len("/frames/"):], "frames", FRAME_FILE)
+        elif path.startswith("/tail/"):
+            self._frame(path[len("/tail/"):], "tail", TAIL_FILE)
         else:
             self._json({"error": "見つかりません"}, 404)
 
@@ -265,11 +365,12 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.close_connection = True  # ダウンロードの中断
 
-    def _frame(self, rest):
-        # /frames/<ジョブID>/<画像名>。どちらも決まった形式の名前だけを受け付ける。
+    def _frame(self, rest, subdir, pattern):
+        # /frames/<ジョブID>/<画像名>(境界フレーム)と/tail/<ジョブID>/<画像名>(末尾フレーム)。
+        # どちらも決まった形式の名前だけを受け付ける。
         job_id, _, name = rest.partition("/")
-        path = os.path.join(JOBS, job_id, "frames", name)
-        if not (JOB_ID.fullmatch(job_id) and FRAME_FILE.fullmatch(name)
+        path = os.path.join(JOBS, job_id, subdir, name)
+        if not (JOB_ID.fullmatch(job_id) and pattern.fullmatch(name)
                 and os.path.isfile(path) and not os.path.islink(path)):
             self._json({"error": "画像がありません"}, 404)
             return
@@ -344,6 +445,11 @@ figure.keep img { border-color: #2a2; }
 figure.drop img { border-color: #888; border-style: dashed; opacity: .8; }
 figcaption { font-size: .8rem; line-height: 1.3; }
 #frames-note { color: #c80; }
+#tail { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: .3rem;
+        max-height: 40rem; overflow-y: auto; border: 1px solid #8888; padding: .3rem; }
+#tail:empty { display: none; }
+#tail figure { cursor: pointer; }
+#end-error { color: #d33; }
 </style>
 </head>
 <body>
@@ -364,6 +470,23 @@ figcaption { font-size: .8rem; line-height: 1.3; }
 緑枠が残るフレーム、灰色の点線枠が除去されるフレームです。時刻はファイル先頭からの位置で、実行時と同じくキーフレームへ合わせた後のものです。</small>
 <p id="frames-note" role="status"></p>
 <div id="frames"></div>
+
+<h3>末尾フレーム</h3>
+<small>録画の末尾3分間を2秒間隔で並べます（「CM区間を検出」の完了時に生成）。最後の保持区間の内側に残ったCMや番宣は
+境界フレームには現れないので、ここで始まる位置を探し、下の「終了位置」に指定してください。画像をクリックするとその時刻が入ります。
+緑枠は現在の最後の区間の終わり（終了位置を指定していればその位置）より前、灰色の点線枠は後ろのフレームです（キーフレームへ合わせる前の目安）。</small>
+<p id="tail-note" role="status"></p>
+<div id="tail"></div>
+
+<h3>終了位置</h3>
+<p><label>終了位置（任意。秒数、または「分:秒」「時:分:秒」。ファイル先頭からの位置）
+<input type="text" id="end-pos" inputmode="decimal" spellcheck="false" placeholder="例: 1745.5 / 29:05 / 0:29:05.5"></label></p>
+<p id="end-error" role="alert"></p>
+<small>指定すると、エンコード実行時（と境界フレームの再生成時）に<strong>最後の保持区間の終わり</strong>をこの位置に置き換えてから処理します。
+保持区間を手で書き換えた場合も、書き換えた後の欄の最後の区間に適用されます。空なら区間の欄のとおりです。
+最後の区間の開始以前や録画の長さを超える値はエラーになり、実行されません。
+終了は他の区間と同じく、この時刻以降で最も近いキーフレームへ合わせる（最大で1GOP、0.5秒程度後ろへずれる）ので、
+CMが始まる時刻より少し手前を指定し、境界フレームを再生成して切れ目を確認してください。</small>
 
 <h2>3. 成果物</h2>
 <label><input type="radio" name="mode" value="master" checked> マスター作成（cut4方式・マスターTSのみ）</label>
@@ -389,6 +512,8 @@ const STATUS = {running: "実行中", done: "完了", warning: "完了（検証�
 const KIND = {detect: "CM区間の検出", run: "エンコード", frames: "境界フレームの生成"};
 const segments = {};   // 入力ファイルごとの区間。別ファイルの区間を誤って使わないため
 const frames = {};     // 入力ファイルごとの境界フレーム {job, data, stale}
+const tails = {};      // 入力ファイルごとの末尾フレーム {job, data}
+const ends = {};       // 入力ファイルごとの終了位置の入力
 let selected = null, running = true, seen = null;
 
 function size(n) {
@@ -431,12 +556,69 @@ function renderFrames() {
     return box;
   }));
 }
+// 終了位置(サーバーのparse_positionと同じ形式)。空ならnull、不正ならNaN。
+function parsePos(s) {
+  s = s.normalize("NFKC").trim();
+  if (!s) return null;
+  const parts = s.split(":"), last = parts[parts.length - 1];
+  if (parts.length > 3 || !/^[0-9]+(\.[0-9]+)?$/.test(last)
+      || !parts.slice(0, -1).every(p => /^[0-9]+$/.test(p))) return NaN;
+  const sec = parseFloat(last), nums = parts.slice(0, -1).map(Number);
+  if ((parts.length > 1 && sec >= 60) || (parts.length === 3 && nums[1] >= 60)) return NaN;
+  return nums.reduce((t, n) => t * 60 + n, 0) * 60 + sec;
+}
+// 区間の欄の最後の区間 [開始, 終了]。読めなければnull。
+function lastSegment() {
+  const lines = $("segments").value.split("\n").map(l => l.split("#")[0].trim()).filter(Boolean);
+  const m = lines.length && lines[lines.length - 1].match(/^([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)$/);
+  return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
+}
+// 終了位置を確認して注意を出し、末尾フレームの色分けに使う終わりの時刻を返す。
+function effectiveEnd() {
+  const end = parsePos($("end-pos").value), last = lastSegment();
+  let msg = "";
+  if (Number.isNaN(end)) msg = "終了位置は秒数か「分:秒」「時:分:秒」で指定してください";
+  else if (end !== null && last && end <= last[0])
+    msg = `終了位置（${end}秒）が最後の区間の開始（${last[0]}秒）以前です。このままでは実行できません`;
+  $("end-error").textContent = msg;
+  return msg ? null : end ?? (last && last[1]);
+}
+function renderTail() {
+  const t = selected === null ? null : tails[selected], box = $("tail");
+  $("tail-note").textContent = t && !t.data ? "末尾フレームを生成できませんでした（ログを確認してください）" : "";
+  const cut = effectiveEnd();
+  if (!t || !t.data) { box.replaceChildren(); box.dataset.job = ""; return; }
+  if (box.dataset.job !== t.job) {   // 画像は作り直さず、色分けだけを更新する
+    box.dataset.job = t.job;
+    box.replaceChildren(...t.data.frames.map(fr => {
+      const label = fr.clock.replace(/\.000$/, "");
+      const fig = el("figure", {title: "クリックで終了位置に指定"},
+        el("img", {src: `/tail/${t.job}/${fr.file}`, alt: `末尾 ${label}`, loading: "lazy",
+                   width: 320, height: 180}),
+        el("figcaption", {textContent: `${label}（${fr.time}秒）`}));
+      fig.dataset.time = fr.time;
+      fig.onclick = () => { $("end-pos").value = label; endChanged(); };
+      return fig;
+    }));
+  }
+  for (const fig of box.children)
+    fig.className = cut === null || +fig.dataset.time < cut ? "keep" : "drop";
+}
 function select(name) {
   selected = name;
   $("segments").value = segments[name] || "";
+  $("end-pos").value = ends[name] || "";
   for (const r of document.querySelectorAll("input[name=input]")) r.checked = r.value === name;
   renderFrames();
+  renderTail();
   buttons();
+}
+function endChanged() {
+  if (selected !== null) {
+    ends[selected] = $("end-pos").value;
+    if (frames[selected] && !frames[selected].stale) { frames[selected].stale = true; renderFrames(); }
+  }
+  renderTail();
 }
 async function api(path, body) {
   const res = await fetch(path, body && {
@@ -478,15 +660,19 @@ async function showJob(job) {
       seen = job.id;
       if (job.kind === "detect" && job.status === "done") {
         segments[job.input] = job.segments;
+        ends[job.input] = "";   // 検出し直したら終了位置の指定は取り消す
         frames[job.input] = {job: job.id, data: job.frames, stale: false};
+        tails[job.input] = {job: job.id, data: job.tail};
         if (selected === null || selected === job.input) select(job.input);
       }
       if (job.kind === "frames" && job.status === "done") {
         // 区間の欄は書き換えない(表示はスナップ後の時刻で、実行時も同じ時刻に合わせられる)。
-        // ページを開き直した場合だけ、依頼した区間を欄に戻す。
+        // ページを開き直した場合だけ、依頼した区間と終了位置を欄に戻す。
         if (segments[job.input] === undefined) segments[job.input] = job.requested;
+        if (ends[job.input] === undefined) ends[job.input] = job.requested_end;
         frames[job.input] = {job: job.id, data: job.frames,
-                             stale: segments[job.input] !== job.requested};
+                             stale: segments[job.input] !== job.requested
+                                    || ends[job.input] !== job.requested_end};
         if (selected === null || selected === job.input) select(job.input);
       }
       await loadFiles();
@@ -517,12 +703,15 @@ $("segments").oninput = () => {
     segments[selected] = $("segments").value;
     if (frames[selected] && !frames[selected].stale) { frames[selected].stale = true; renderFrames(); }
   }
+  renderTail();
   buttons();
 };
+$("end-pos").oninput = endChanged;
 $("detect").onclick = () => start("/api/detect", {input: selected});
-$("frames-btn").onclick = () => start("/api/frames", {input: selected, segments: $("segments").value});
+$("frames-btn").onclick = () => start("/api/frames", {
+  input: selected, segments: $("segments").value, end: $("end-pos").value});
 $("run").onclick = () => start("/api/run", {
-  input: selected, segments: $("segments").value, name: $("name").value,
+  input: selected, segments: $("segments").value, end: $("end-pos").value, name: $("name").value,
   mode: document.querySelector("input[name=mode]:checked").value});
 loadFiles().catch(e => { $("error").textContent = e.message; }).then(poll);
 </script>
