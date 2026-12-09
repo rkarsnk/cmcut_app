@@ -65,6 +65,53 @@ nixserv 上では NixOS-Server-config の `hosts/nixserv/container/cmcut.nix` �
 `cmcut-build-image` でイメージをビルドし、`podman-cmcut` サービスとして上記と同等の構成で起動している
 （rootful podman、`--cpu-shares=256`、systemd 側で Nice=10 / CPUWeight・IOWeight=25）。
 
+## flake として使う（NixOS モジュール）
+
+このリポジトリは flake になっており、上記の `cmcut.nix` と同等の NixOS モジュールを公開している。
+
+| 出力 | 内容 |
+| --- | --- |
+| `nixosModules.cmcut`（`nixosModules.default` も同じ） | cmcut コンテナ一式（`virtualisation.oci-containers.containers.cmcut`、イメージビルド用 oneshot `cmcut-build-image`、`/srvdata/cmcut` の tmpfiles、ポート 8890、低優先度設定） |
+| `packages.<system>.cmcut-app` | コンテナに必要なソース（`Dockerfile`・`comskip.ini`・`app/`）だけを入れたストアパス |
+
+モジュールは `Dockerfile`・`app/`・`comskip.ini` をこの flake 自身のソースツリー（ストアパス）から参照するので、
+利用側のリポジトリにアプリのファイルを置く必要はない。イメージは従来どおり Debian ベースの `Dockerfile` を
+`podman build` してビルドする。モジュールを import するとそのまま有効になる（enable オプションはない）。
+
+NixOS-Server-config 側での組み込み例（`flake.nix`）:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    cmcut.url = "github:rkarsnk/cmcut_app";
+    cmcut.inputs.nixpkgs.follows = "nixpkgs";
+  };
+}
+```
+
+ホストの構成で（`cmcut.nix` の import の代わりに）モジュールを import する:
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.cmcut.nixosModules.cmcut ];
+}
+```
+
+更新の反映:
+
+- `nix flake update cmcut` で新しいリビジョンを取り込み `nixos-rebuild switch` すると、`Dockerfile`・`app/`・`comskip.ini`
+  のどれかが変わっていればストアパスが変わるため、`cmcut-build-image`（イメージの再ビルド）と `podman-cmcut` が再起動される
+  （実行中のジョブは中断されるので注意）。README など他のファイルだけの変更では再起動されない。
+- Debian・Comskip を最新に更新したい場合は、キャッシュなしでビルドしてからコンテナを再起動する。ビルドコンテキストの
+  ストアパスは `systemctl cat cmcut-build-image.service` の `ExecStart` で確認できる:
+
+  ```sh
+  sudo podman build --pull=always --no-cache -t localhost/cmcut:latest /nix/store/<hash>-cmcut-app-src
+  sudo systemctl restart podman-cmcut.service
+  ```
+
 ## 経緯
 
 2026-12-09 に、NixOS-Server-config リポジトリ（ブランチ `oscar/cmcut-encode-container`）の
